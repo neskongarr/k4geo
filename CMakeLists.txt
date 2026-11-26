@@ -76,6 +76,8 @@ file(GLOB sources
   ./FCCee/MDI/src/k4geo_Beampipe_o1_v01_geo.cpp
   ./FCCee/MDI/src/Mask_o1_v01_geo_claude.cpp
   ./FCCee/MDI/src/k4geo_Mask_o1_v01_geo.cpp
+  ./FCCee/MDI/src/EllipToCone_Beampipe_o1_v01_geo.cpp
+  ./FCCee/MDI/src/EllipToCone_Mask_o1_v01_geo.cpp
 
   )
 

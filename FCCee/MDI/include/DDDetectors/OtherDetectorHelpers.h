@@ -39,8 +39,7 @@ typedef enum {               // These constants are also used in the MySQL datab
   kUpstreamSlicedBoth = 16,  // upstream, with both faces parallel to a tilted piece
   kDnstreamSlicedBoth = 17,  // downstream, with both faces parallel to a tilted piece
   kUpstreamTrapezoid = 18,   // upstream, rotated by half the crossing angle but not axial-symmetric
-  kUpDnstream =
-      21, // both branches built together as one solid (union of up and dn cones), overlap-free at the crossing
+  kUpDnstream =        21, // both branches built together as one solid (union of up and dn cones), overlap-free at the crossing
 
 } ECrossType;
 
