@@ -11,6 +11,8 @@
 #ifndef DDDETECTORS_ELLIPTOCONEHELPERS_H
 #define DDDETECTORS_ELLIPTOCONEHELPERS_H 1
 
+#include "DDDetectors/OtherDetectorHelpers.h"
+
 #include "DD4hep/Printout.h"
 #include "DD4hep/Shapes.h"
 
@@ -22,52 +24,37 @@
 #include <utility>
 #include <vector>
 
+// Helpers of EllipToCone_Mask_o1_v01 and EllipToCone_Beampipe_o1_v01. The drivers keep all the logic of their cylinder
+// counterparts (crossing types and angles come from ODH, in OtherDetectorHelpers.h; hierarchy, transformations and
+// placements are in the drivers). This header only turns vertices requested by the driver into solids; it knows nothing
+// about crossing angles or the volume hierarchy.
 namespace ECH { // EllipToConeHelpers
 
-// Section types of EllipToCone_Mask_o1_v01 and EllipToCone_Beampipe_o1_v01. Both are elliptical cones centred on the
-// z-axis (like ODH::kCenter), with semi-axes (a, b) along (x, y) changing linearly from the start to the end of the
-// section. They differ only in how the polygonal cone is built, without any boolean solid:
+using Vertex = dd4hep::TessellatedSolid::Vertex;
+
+// Section types: either the legacy central shape made of general trapezoids ("GeneralTraps"), or a crossing role of
+// ODH with the suffix "Ell" ("CenterEll", "PunchedCenterEll", "UpstreamClippedFrontEll", ...), built as one tessellated
+// solid per section.
 typedef enum {
-  kGeneralTraps = 0, // nSect general trapezoids (EightPointSolid, the G4GenericTrap of DD4hep), one per sector
-  kTessSolids = 1,   // one tessellated solid
+  kGeneralTraps = 0, // nSect general trapezoids (EightPointSolid, the G4GenericTrap of DD4hep), one per sector;
+                     // on the z-axis only
+  kEll = 1,          // tessellated elliptical cone, crossing role in crossType
 } EShapeType;
 
-static EShapeType getShapeType(std::string const& type) {
+static EShapeType getShapeType(std::string const& type, ODH::ECrossType& crossType) {
 
-  std::map<std::string, ECH::EShapeType> ShapeTypes;
-  ShapeTypes["GeneralTraps"] = ECH::kGeneralTraps;
-  ShapeTypes["TessSolids"] = ECH::kTessSolids;
-
-  std::map<std::string, ECH::EShapeType>::const_iterator st = ShapeTypes.find(type);
-  if (st == ShapeTypes.end()) {
-    throw std::runtime_error("Unknown Shape Type for this geometry");
-  }
-  return st->second;
-}
-
-static bool checkForSensibleGeometry(double crossingAngle, EShapeType shapeType) {
-  // both shape types are centred on the z-axis, so any crossing angle is fine
-  switch (shapeType) {
-  case kGeneralTraps:
-  case kTessSolids:
-    return true;
-  default:
-    printout(dd4hep::ERROR, "Mask/Beampip", "Unknown shape type, crossing angle %f.", crossingAngle);
-    return false; // premature exit, dd4hep will abort now
-  }
-}
-
-static double getCurrentAngle(double /*crossingAngle*/, EShapeType shapeType) {
-  double tmpAngle;
-  switch (shapeType) {
-  case kGeneralTraps:
-  case kTessSolids:
-  default:
-    tmpAngle = 0; // on the z-axis
-    break;
+  if (type == "GeneralTraps") {
+    crossType = ODH::kCenter;
+    return kGeneralTraps;
   }
 
-  return tmpAngle;
+  const std::string suffix = "Ell";
+  if (type.size() <= suffix.size() || type.compare(type.size() - suffix.size(), suffix.size(), suffix) != 0) {
+    throw std::runtime_error("Unknown Shape Type for this geometry: '" + type +
+                             "' (expected GeneralTraps or a crossing type with the suffix 'Ell')");
+  }
+  crossType = ODH::getCrossType(type.substr(0, type.size() - suffix.size()));
+  return kEll;
 }
 
 // General trapezoids.
@@ -129,76 +116,118 @@ inline std::vector<dd4hep::Solid> constructGeneralTrapsTube(const std::string& s
   return sectors;
 }
 
-// Tessellated solids.
-// The whole cone is one solid, so there are no faces between sectors and the vertices can be the exact points
-// (a cos t, b sin t) of the cone: the straight line between the same t at -zHalf and +zHalf lies on the cone. Each
-// twisted quadrilateral face becomes two triangles, with the same diagonal for the wall and the tube, so their outer
-// surfaces coincide.
+// Tessellated elliptical cones.
+// The cone is described by its generators: the straight lines from (a1 cos t, b1 sin t, -L) to (a2 cos t, b2 sin t, +L),
+// t = parameter of the ellipse, t_i = phi1 + (phi2 - phi1) i / nSect. A face made of two triangles between two
+// neighbouring generators lies on the cone exactly where the generators are, and the same diagonal is used for the solid
+// cone and the hollow one, so the outer surface of a wall coincides with the one of its tube.
+// The polar angle of (a cos t, b sin t) is atan2(b sin t, a cos t), generally different from t when a != b.
 
-// The wall: outer side, inner side (normals towards the axis) and two annular end faces.
-inline dd4hep::Solid constructTessSolidWall(const std::string& solidName, double zHalf, int nSect, double aMin1,
-                                            double bMin1, double aMax1, double bMax1, double aMin2, double bMin2,
-                                            double aMax2, double bMax2) {
-  using Vertex = dd4hep::TessellatedSolid::Vertex;
+inline bool isFullCircle(double phi1, double phi2) { return std::abs((phi2 - phi1) - 2. * M_PI) < 1.e-9; }
 
-  // rings of nSect vertices: outer at -zHalf, outer at +zHalf, inner at -zHalf, inner at +zHalf
-  std::vector<Vertex> vertices;
-  const double semiAxes[4][2] = {{aMax1, bMax1}, {aMax2, bMax2}, {aMin1, bMin1}, {aMin2, bMin2}};
-  const double zRing[4] = {-zHalf, +zHalf, -zHalf, +zHalf};
-  for (int ring = 0; ring < 4; ++ring) {
-    for (int i = 0; i < nSect; ++i) {
-      const double t = (2. * M_PI / nSect) * i;
-      vertices.push_back(Vertex(std::cos(t) * semiAxes[ring][0], std::sin(t) * semiAxes[ring][1], zRing[ring]));
-    }
+// The end ring of a cone: its generators, first mapped by the transformation T (frame of the cone -> frame of the
+// driver) and then intersected with the plane given by planePoint and planeNormal (in the frame of the driver; the
+// normal does not need to be a unit vector). A plane z = const together with T = identity gives a flat end face of the
+// cone; a tilted plane gives a clipped one; with T = the placement of a hole in its mother and the end planes of the
+// mother, a hole that ends exactly in the end faces of its mother. L only sets the two points defining each generator.
+// The ring has nSect vertices for a full circle, nSect + 1 otherwise.
+inline std::vector<Vertex> generatorRing(double a1, double b1, double a2, double b2, double L, int nSect, double phi1,
+                                         double phi2, const dd4hep::Transform3D& T, const dd4hep::Position& planePoint,
+                                         const dd4hep::Position& planeNormal) {
+  using ROOT::Math::XYZPoint;
+
+  const int nRing = isFullCircle(phi1, phi2) ? nSect : nSect + 1;
+  std::vector<Vertex> ring;
+  ring.reserve(nRing);
+
+  for (int i = 0; i < nRing; ++i) {
+    const double t = phi1 + (phi2 - phi1) * i / nSect;
+    const XYZPoint p0 = T(XYZPoint(a1 * std::cos(t), b1 * std::sin(t), -L));
+    const XYZPoint p1 = T(XYZPoint(a2 * std::cos(t), b2 * std::sin(t), +L));
+
+    const double dx = p1.x() - p0.x(), dy = p1.y() - p0.y(), dz = p1.z() - p0.z();
+    const double denom = dx * planeNormal.x() + dy * planeNormal.y() + dz * planeNormal.z();
+    if (std::abs(denom) < 1.e-12)
+      throw std::runtime_error("EllipToConeHelpers: a generator of the cone is parallel to the end plane");
+
+    const double s = ((planePoint.x() - p0.x()) * planeNormal.x() + (planePoint.y() - p0.y()) * planeNormal.y() +
+                      (planePoint.z() - p0.z()) * planeNormal.z()) /
+                     denom;
+    ring.push_back(Vertex(p0.x() + s * dx, p0.y() + s * dy, p0.z() + s * dz));
   }
-  const int o1 = 0, o2 = nSect, i1 = 2 * nSect, i2 = 3 * nSect;
-
-  dd4hep::TessellatedSolid wall(solidName, vertices);
-  for (int i = 0; i < nSect; ++i) {
-    const int next = (i + 1) % nSect;
-    wall.addFacet(o1 + i, o1 + next, o2 + next); // outer side
-    wall.addFacet(o1 + i, o2 + next, o2 + i);
-    wall.addFacet(i1 + i, i2 + next, i1 + next); // inner side
-    wall.addFacet(i1 + i, i2 + i, i2 + next);
-    wall.addFacet(o2 + i, o2 + next, i2 + next); // end face at +zHalf
-    wall.addFacet(o2 + i, i2 + next, i2 + i);
-    wall.addFacet(o1 + i, i1 + next, o1 + next); // end face at -zHalf
-    wall.addFacet(o1 + i, i1 + i, i1 + next);
-  }
-  wall->CloseShape(true, true, false);
-  return wall;
+  return ring;
 }
 
-// The tube (including vacuum and wall): the solid cone of the outer ellipse (aMax, bMax).
-inline dd4hep::Solid constructTessSolidTube(const std::string& solidName, double zHalf, int nSect, double aMax1,
-                                            double bMax1, double aMax2, double bMax2) {
-  using Vertex = dd4hep::TessellatedSolid::Vertex;
+// The point where the axis of the cone (the generator with a = b = 0) meets an end plane: the centre of that end face
+// of a solid cone.
+inline Vertex axisPoint(double L, const dd4hep::Transform3D& T, const dd4hep::Position& planePoint,
+                        const dd4hep::Position& planeNormal) {
+  return generatorRing(0., 0., 0., 0., L, 1, 0., 2. * M_PI, T, planePoint, planeNormal)[0];
+}
 
-  // ring at -zHalf, ring at +zHalf, then the centres of the two end faces
-  std::vector<Vertex> vertices;
-  for (int i = 0; i < nSect; ++i) {
-    const double t = (2. * M_PI / nSect) * i;
-    vertices.push_back(Vertex(std::cos(t) * aMax1, std::sin(t) * bMax1, -zHalf));
-  }
-  for (int i = 0; i < nSect; ++i) {
-    const double t = (2. * M_PI / nSect) * i;
-    vertices.push_back(Vertex(std::cos(t) * aMax2, std::sin(t) * bMax2, +zHalf));
-  }
-  const int centre1 = vertices.size();
-  vertices.push_back(Vertex(0., 0., -zHalf));
-  const int centre2 = vertices.size();
-  vertices.push_back(Vertex(0., 0., +zHalf));
+// The tessellated cone from its end rings: outer1 (start) and outer2 (end) of the outer surface, inner1 and inner2 of
+// the inner surface (normals towards the axis). If inner1 is empty the cone is solid (inner semi-axes = 0): the end
+// faces are then fans to axis1 and axis2, the centres of the end faces. For a phi range smaller than a full circle the two
+// cut faces at phi1 and phi2 close the solid (each is a quadrilateral made of two triangles).
+inline dd4hep::Solid constructTessSolid(const std::string& solidName, const std::vector<Vertex>& outer1,
+                                        const std::vector<Vertex>& outer2, const std::vector<Vertex>& inner1,
+                                        const std::vector<Vertex>& inner2, const Vertex& axis1, const Vertex& axis2,
+                                        bool fullCircle) {
+  const bool hollow = !inner1.empty();
+  const int n = outer1.size(); // vertices per ring
 
-  dd4hep::TessellatedSolid tube(solidName, vertices);
-  for (int i = 0; i < nSect; ++i) {
-    const int next = (i + 1) % nSect;
-    tube.addFacet(i, next, nSect + next); // side, same triangles as the outer side of the wall
-    tube.addFacet(i, nSect + next, nSect + i);
-    tube.addFacet(centre1, next, i);                 // end face at -zHalf
-    tube.addFacet(centre2, nSect + i, nSect + next); // end face at +zHalf
+  if (int(outer2.size()) != n || (hollow && (int(inner1.size()) != n || int(inner2.size()) != n)))
+    throw std::runtime_error("EllipToConeHelpers: the rings of the cone " + solidName + " differ in size");
+
+  // rings in this order: outer at the start, outer at the end, inner at the start, inner at the end
+  std::vector<Vertex> vertices(outer1);
+  vertices.insert(vertices.end(), outer2.begin(), outer2.end());
+  if (hollow) {
+    vertices.insert(vertices.end(), inner1.begin(), inner1.end());
+    vertices.insert(vertices.end(), inner2.begin(), inner2.end());
+  } else {
+    vertices.push_back(axis1);
+    vertices.push_back(axis2);
   }
-  tube->CloseShape(true, true, false);
-  return tube;
+  const int o1 = 0, o2 = n, i1 = 2 * n, i2 = 3 * n; // first vertex of each ring
+  const int c1 = 2 * n, c2 = 2 * n + 1;             // centres of the end faces (solid cone)
+
+  dd4hep::TessellatedSolid solid(solidName, vertices);
+
+  const int nSegments = fullCircle ? n : n - 1;
+  for (int i = 0; i < nSegments; ++i) {
+    const int next = (i + 1) % n;
+    solid.addFacet(o1 + i, o1 + next, o2 + next); // outer side
+    solid.addFacet(o1 + i, o2 + next, o2 + i);
+    if (hollow) {
+      solid.addFacet(i1 + i, i2 + next, i1 + next); // inner side
+      solid.addFacet(i1 + i, i2 + i, i2 + next);
+      solid.addFacet(o2 + i, o2 + next, i2 + next); // end face at the end
+      solid.addFacet(o2 + i, i2 + next, i2 + i);
+      solid.addFacet(o1 + i, i1 + next, o1 + next); // end face at the start
+      solid.addFacet(o1 + i, i1 + i, i1 + next);
+    } else {
+      solid.addFacet(c1, o1 + next, o1 + i); // end face at the start
+      solid.addFacet(c2, o2 + i, o2 + next); // end face at the end
+    }
+  }
+
+  if (!fullCircle) { // cut faces at phi1 (first generator) and phi2 (last generator)
+    for (int k : {0, n - 1}) {
+      const int c = hollow ? i2 + k : c2; // end of the cut at the end of the cone, towards the axis
+      const int d = hollow ? i1 + k : c1; // end of the cut at the start of the cone, towards the axis
+      if (k == 0) {
+        solid.addFacet(o1 + k, o2 + k, c);
+        solid.addFacet(o1 + k, c, d);
+      } else { // the final phi boundary has the opposite outward orientation
+        solid.addFacet(o1 + k, c, o2 + k);
+        solid.addFacet(o1 + k, d, c);
+      }
+    }
+  }
+
+  solid->CloseShape(true, true, false);
+  return solid;
 }
 
 } // namespace ECH
